@@ -226,7 +226,7 @@ static BOOL VCamDecodeImage(NSString *path, UIImage **imageOut) {
     CGImageSourceRef imageSource = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
     if (!imageSource) {
         VCamSetRuntimeStatus(@"mediaState", @"image-open-failed");
-        VCamSetRuntimeStatus(@"mediaDetail", @"ImageIO could not open the selected photo from the shared media folder");
+        VCamSetRuntimeStatus(@"mediaDetail", @"无法从共享素材目录打开所选照片");
         return NO;
     }
 
@@ -247,7 +247,7 @@ static BOOL VCamDecodeImage(NSString *path, UIImage **imageOut) {
     CFRelease(imageSource);
     if (!imageRef) {
         VCamSetRuntimeStatus(@"mediaState", @"image-decode-failed");
-        VCamSetRuntimeStatus(@"mediaDetail", @"ImageIO could not decode the selected photo at its original pixel dimensions");
+        VCamSetRuntimeStatus(@"mediaDetail", @"无法按原始像素解码所选照片");
         return NO;
     }
 
@@ -258,7 +258,7 @@ static BOOL VCamDecodeImage(NSString *path, UIImage **imageOut) {
     if (imageOut) *imageOut = image;
 
     VCamSetRuntimeStatus(@"mediaState", @"loaded-image");
-    VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"Photo decoded (%zux%zu, original pixel dimensions)", decodedWidth, decodedHeight]);
+    VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"照片已解码（%zux%zu，原始像素）", decodedWidth, decodedHeight]);
     return YES;
 }
 
@@ -278,7 +278,7 @@ static BOOL VCamPrepareVideo(NSString *path,
     AVAssetTrack *videoTrack = tracks.firstObject;
     if (!videoTrack) {
         VCamSetRuntimeStatus(@"mediaState", @"video-track-missing");
-        VCamSetRuntimeStatus(@"mediaDetail", @"The selected file contains no readable video track");
+        VCamSetRuntimeStatus(@"mediaDetail", @"所选文件没有可读取的视频轨");
         return NO;
     }
 
@@ -323,7 +323,7 @@ static BOOL VCamPrepareVideo(NSString *path,
     if (preferredTransformOut) *preferredTransformOut = videoTrack.preferredTransform;
 
     VCamSetRuntimeStatus(@"mediaState", @"loaded-video");
-    VCamSetRuntimeStatus(@"mediaDetail", @"Video player ready; imported video is normalized to a camera-friendly 1080p/30 FPS stream when supported");
+    VCamSetRuntimeStatus(@"mediaDetail", @"视频已就绪；导入视频已归一化为相机友好的 1080p/30 帧");
     return YES;
 }
 
@@ -331,7 +331,7 @@ static BOOL VCamOpenSelectedMediaForRead(NSString *path) {
     if (path.length == 0) {
         VCamSetRuntimeStatus(@"mediaFileAccess", @"failed");
         VCamSetRuntimeStatus(@"mediaState", @"file-not-readable");
-        VCamSetRuntimeStatus(@"mediaDetail", @"The selected media path is empty");
+        VCamSetRuntimeStatus(@"mediaDetail", @"所选素材路径为空");
         return NO;
     }
 
@@ -345,7 +345,7 @@ static BOOL VCamOpenSelectedMediaForRead(NSString *path) {
         VCamSetRuntimeStatus(@"mediaFileAccess", @"failed");
         VCamSetRuntimeStatus(@"mediaFileOpenErrno", @(savedErrno));
         VCamSetRuntimeStatus(@"mediaState", @"file-not-readable");
-        VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"open() failed (errno %d: %s); path %@", savedErrno, strerror(savedErrno), path]);
+        VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"打开失败（errno %d: %s）；路径 %@", savedErrno, strerror(savedErrno), path]);
         return NO;
     }
 
@@ -356,14 +356,14 @@ static BOOL VCamOpenSelectedMediaForRead(NSString *path) {
     if (!regularFile) {
         VCamSetRuntimeStatus(@"mediaFileAccess", @"failed");
         VCamSetRuntimeStatus(@"mediaState", @"invalid-file");
-        VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"The selected path is not a regular file (errno %d: %s)", statErrno, strerror(statErrno)]);
+        VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"所选路径不是常规文件（errno %d: %s）", statErrno, strerror(statErrno)]);
         return NO;
     }
 
     VCamSetRuntimeStatus(@"mediaFileAccess", @"readable");
     VCamSetRuntimeStatus(@"mediaFileOpenErrno", @0);
     VCamSetRuntimeStatus(@"mediaFileSize", @((unsigned long long)fileInfo.st_size));
-    VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"File readable by mediaserverd (%llu bytes)", (unsigned long long)fileInfo.st_size]);
+    VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"相机服务可读取（%llu 字节）", (unsigned long long)fileInfo.st_size]);
     return YES;
 }
 
@@ -436,13 +436,13 @@ void loadReplacementMedia(void) {
             }
             VCamSetRuntimeStatus(@"replacementRendered", @NO);
             VCamSetRuntimeStatus(@"mediaState", @"disabled");
-            VCamSetRuntimeStatus(@"mediaDetail", @"Replacement is turned off");
+            VCamSetRuntimeStatus(@"mediaDetail", @"画面替换已关闭");
             return;
         }
         if (![pathValue isKindOfClass:[NSString class]] || [(NSString *)pathValue length] == 0) {
             VCamSetRuntimeStatus(@"replacementRendered", @NO);
             VCamSetRuntimeStatus(@"mediaState", @"no-selection");
-            VCamSetRuntimeStatus(@"mediaDetail", @"mediaserverd has not received a selected media path from SpringBoard");
+            VCamSetRuntimeStatus(@"mediaDetail", @"相机服务尚未收到所选素材路径");
             return;
         }
         newPath = observedPath;
@@ -483,7 +483,7 @@ void loadReplacementMedia(void) {
         VCamSetRuntimeStatus(@"replacementRenderedAt", nil);
         VCamSetRuntimeStatus(@"renderError", nil);
         VCamSetRuntimeStatus(@"mediaState", @"loading");
-        VCamSetRuntimeStatus(@"mediaDetail", @"Opening selected media in the camera service");
+        VCamSetRuntimeStatus(@"mediaDetail", @"正在相机服务中打开素材");
         shouldStartLoad = YES;
     }
 
@@ -527,7 +527,7 @@ void loadReplacementMedia(void) {
                 if (image) {
                     sReplacementImage = image;
                     sCurrentMode = VCamModeImage;
-                    VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"Photo ready (%zux%zu)", CGImageGetWidth(image.CGImage), CGImageGetHeight(image.CGImage)]);
+                    VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"照片已就绪（%zux%zu）", CGImageGetWidth(image.CGImage), CGImageGetHeight(image.CGImage)]);
                 } else {
                     sVideoPlayer = player;
                     sVideoOutput = videoOutput;
