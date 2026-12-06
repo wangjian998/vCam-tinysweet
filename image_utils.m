@@ -73,6 +73,9 @@ static NSString *sReaderPath = nil;
 static NSString *sReaderFailedPath = nil;
 static BOOL sReaderStarting = NO;
 static CGAffineTransform sReaderPreferredTransform = {1, 0, 0, 1, 0, 0};
+static CFTimeInterval sLastReaderRestartAt = 0.0;
+static BOOL sReaderRestartPending = NO;
+static NSInteger sReaderRestartFailures = 0;
 
 static void VCamEnsureState(void) {
     dispatch_once(&sLockOnce, ^{
@@ -304,6 +307,8 @@ static void VCamStopReaderLocked(void) {
     }
     VCamCloseReaderLocked();
     sReaderPath = nil;
+    sReaderRestartPending = NO;
+    sReaderRestartFailures = 0;
 }
 
 static BOOL VCamBuildReaderLocked(NSString *path) {
@@ -421,13 +426,54 @@ static void VCamStartReaderPumpLocked(void) {
             }
 
             if (needRestart) {
+                // Rebuilding the reader means a fresh AVAssetReader + composition, which
+                // costs tens of milliseconds. Doing that inline on the 30fps pump stalls
+                // frame delivery long enough for the Camera app to time out, so throttle
+                // it and hand the work to the queue without blocking this tick.
+                CFTimeInterval nowAt = CACurrentMediaTime();
+                if (sReaderRestartPending || nowAt - sLastReaderRestartAt < 0.5) return;
                 NSString *path = nil;
                 @synchronized (sReaderLock) { path = [sReaderPath copy]; }
                 if (path.length == 0) return;
-                @synchronized (sReaderLock) {
-                    VCamCloseReaderLocked();
-                    VCamBuildReaderLocked(path);
-                }
+
+                sLastReaderRestartAt = nowAt;
+                sReaderRestartPending = YES;
+                dispatch_async(sVideoFrameQueue, ^{
+                    @autoreleasepool {
+                        BOOL rebuilt = NO;
+                        @synchronized (sReaderLock) {
+                            if (sEnabled && sCurrentMode == VCamModeReader) {
+                                VCamCloseReaderLocked();
+                                rebuilt = VCamBuildReaderLocked(path);
+                            }
+                        }
+
+                        if (rebuilt) {
+                            sReaderRestartFailures = 0;
+                            sReaderRestartPending = NO;
+                            return;
+                        }
+
+                        sReaderRestartFailures++;
+                        sReaderRestartPending = NO;
+                        if (sReaderRestartFailures < 4) return;
+
+                        // Loop rebuild keeps failing; stop decoding instead of hammering the
+                        // daemon, and hand over to the JPEG frame sequence if one exists.
+                        sReaderRestartFailures = 0;
+                        sReaderFailedPath = [path copy];
+                        @synchronized (sReaderLock) { VCamStopReaderLocked(); }
+                        @synchronized (sLock) {
+                            if (sCurrentMode == VCamModeReader) {
+                                sCurrentMode = VCamModeNone;
+                                sLoadedFramesPath = nil;
+                                VCamSetRuntimeStatus(@"videoFramePump", @"stopped");
+                                VCamSetRuntimeStatus(@"videoDecodeMode", @"frame-sequence");
+                                VCamSetRuntimeStatus(@"mediaDetail", @"视频循环失败，已回退到帧序列");
+                            }
+                        }
+                    }
+                });
             }
         }
     });
@@ -1010,6 +1056,18 @@ void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
     if (fabs(radians) > 0.0001) source = [source imageByApplyingTransform:CGAffineTransformMakeRotation(radians)];
 
     CGRect rotatedExtent = source.extent;
+    // Landscape-stored video frames come out sideways inside the camera preview buffer
+    // (preview shows horizontal while the still capture reads vertical). Rotate them a
+    // quarter turn here so preview and capture agree and both read upright.
+    if ((mode == VCamModeReader || mode == VCamModeVideo) &&
+        rotatedExtent.size.width > rotatedExtent.size.height) {
+        source = [source imageByApplyingTransform:CGAffineTransformMakeRotation((CGFloat)M_PI_2)];
+        rotatedExtent = source.extent;
+        source = [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-rotatedExtent.origin.x,
+                                                                                  -rotatedExtent.origin.y)];
+        rotatedExtent = source.extent;
+    }
+
     CGFloat fitScale = MAX((CGFloat)targetWidth / MAX(rotatedExtent.size.width, 1.0),
                            (CGFloat)targetHeight / MAX(rotatedExtent.size.height, 1.0));
     CGFloat scale = fitScale * zoomValue;
