@@ -910,14 +910,14 @@ static NSString *VCamLocalizedState(NSString *state) {
 
     AVAssetImageGenerator *generator = [[AVAssetImageGenerator alloc] initWithAsset:asset];
     generator.appliesPreferredTrackTransform = YES;
-    generator.maximumSize = CGSizeMake(1440.0, 1440.0);
-    generator.requestedTimeToleranceBefore = CMTimeMake(1, 15);
-    generator.requestedTimeToleranceAfter = CMTimeMake(1, 15);
+    generator.maximumSize = CGSizeMake(1280.0, 1280.0);
+    generator.requestedTimeToleranceBefore = CMTimeMake(1, 40);
+    generator.requestedTimeToleranceAfter = CMTimeMake(1, 40);
 
-    const double framesPerSecond = 10.0;
+    const double framesPerSecond = 20.0;
     NSUInteger frameCount = (NSUInteger)floor(duration * framesPerSecond);
     if (frameCount < 2) frameCount = 2;
-    if (frameCount > 600) frameCount = 600;
+    if (frameCount > 900) frameCount = 900;
 
     dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"正在提取视频帧…"; });
 
@@ -935,7 +935,7 @@ static NSString *VCamLocalizedState(NSString *state) {
                     (__bridge CFURLRef)url, (__bridge CFStringRef)@"public.jpeg", 1, NULL);
                 if (destination) {
                     NSDictionary *properties = @{
-                        (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.78
+                        (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.72
                     };
                     CGImageDestinationAddImage(destination, image, (__bridge CFDictionaryRef)properties);
                     if (CGImageDestinationFinalize(destination)) {

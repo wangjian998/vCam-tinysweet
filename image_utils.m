@@ -60,7 +60,7 @@ static NSString *sLoadedFramesPath = nil;
 static NSUInteger sFrameIndex = 0;
 static UIImage *sFrameImage = nil;
 static dispatch_source_t sFrameTimer = nil;
-static const CGFloat sFrameInterval = 1.0 / 10.0;
+static const CGFloat sFrameInterval = 1.0 / 20.0;
 
 static void VCamEnsureState(void) {
     dispatch_once(&sLockOnce, ^{
