@@ -13,6 +13,7 @@ NSString * const VCamOffsetYKey = @"OffsetY";
 NSString * const VCamRotationKey = @"Rotation";
 NSString * const VCamZoomKey = @"Zoom";
 NSString * const VCamVideoPausedKey = @"VideoPaused";
+NSString * const VCamFramesPathKey = @"FramesPath";
 NSString * const VCamRuntimeVersion = @"0.1.34";
 
 static NSString *VCamPreferencesDirectory(void) {

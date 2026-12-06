@@ -2,6 +2,7 @@
 #import "vcam_shared.h"
 #import <PhotosUI/PhotosUI.h>
 #import <AVFoundation/AVFoundation.h>
+#import <ImageIO/ImageIO.h>
 #import <math.h>
 #import <UIKit/UIKit.h>
 #import <sys/stat.h>
@@ -669,7 +670,9 @@ static NSString *VCamLocalizedState(NSString *state) {
             @"player-failed": @"播放器失败", @"paused-replacement-disabled": @"替换已关闭",
             @"not-active": @"未启动", @"waiting": @"等待中", @"readable": @"可读取",
             @"failed-access": @"读取失败", @"alive": @"正常", @"stale": @"过期",
-            @"on": @"已启用", @"off": @"已停用"
+            @"on": @"已启用", @"off": @"已停用",
+            @"loaded-frames": @"视频帧就绪", @"frames": @"帧序列运行中",
+            @"frames-loading": @"帧序列加载中", @"frames-failed": @"帧序列不可用"
         };
     });
     NSString *localized = map[state] ?: map[state.lowercaseString];
@@ -843,9 +846,20 @@ static NSString *VCamLocalizedState(NSString *state) {
     VCamSetSetting(VCamEnabledKey, @YES);
 
     NSString *directory = VCamMediaDirectory();
+    NSString *currentBase = [filename stringByDeletingPathExtension];
     for (NSString *existingName in [fileManager contentsOfDirectoryAtPath:directory error:nil]) {
-        if (![existingName hasPrefix:@"media-"] || [existingName isEqualToString:filename]) continue;
+        if (![existingName hasPrefix:@"media-"]) continue;
         NSString *existingPath = [directory stringByAppendingPathComponent:existingName];
+        BOOL isDirectory = NO;
+        if ([fileManager fileExistsAtPath:existingPath isDirectory:&isDirectory]) {
+            if (isDirectory) {
+                // Keep the frame folder that belongs to the media just imported.
+                if ([[existingName stringByDeletingPathExtension] isEqualToString:currentBase]) continue;
+                [fileManager removeItemAtPath:existingPath error:nil];
+                continue;
+            }
+        }
+        if ([existingName isEqualToString:filename]) continue;
         [fileManager removeItemAtPath:existingPath error:nil];
     }
     if (!VCamCopySetting(VCamZoomKey)) VCamSetSetting(VCamZoomKey, @1.0);
@@ -859,6 +873,99 @@ static NSString *VCamLocalizedState(NSString *state) {
             : @"素材已导入 · 可交给相机";
         [self refreshStatus];
         [self updateVideoButton];
+    });
+}
+
+- (NSString *)framesDirectoryPath {
+    return [VCamMediaDirectory() stringByAppendingPathComponent:@"frames"];
+}
+
+// The camera service cannot reliably host an AVPlayer, so the clip is pre-decoded
+// here (SpringBoard) into JPEG frames. mediaserverd then only uses ImageIO, the
+// same pipeline that already works for still photos.
+- (void)extractFramesFromVideoAtPath:(NSString *)sourcePath filename:(NSString *)filename {
+    NSString *directory = [VCamMediaDirectory() stringByAppendingPathComponent:[filename stringByDeletingPathExtension]];
+    NSFileManager *fileManager = NSFileManager.defaultManager;
+    [fileManager removeItemAtPath:directory error:nil];
+    NSError *directoryError = nil;
+    [fileManager createDirectoryAtPath:directory
+           withIntermediateDirectories:YES
+                            attributes:@{ NSFilePosixPermissions: @0755 }
+                                 error:&directoryError];
+    if (directoryError) {
+        dispatch_async(dispatch_get_main_queue(), ^{ VCamSetSetting(VCamFramesPathKey, nil);
+            self->_statusLabel.text = @"无法创建视频帧目录"; });
+        return;
+    }
+    chmod(directory.fileSystemRepresentation, 0777);
+
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:sourcePath] options:nil];
+    NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
+    double duration = CMTIME_IS_NUMERIC(asset.duration) ? CMTimeGetSeconds(asset.duration) : 0.0;
+    if (tracks.count == 0 || duration <= 0.0) {
+        dispatch_async(dispatch_get_main_queue(), ^{ VCamSetSetting(VCamFramesPathKey, nil);
+            self->_statusLabel.text = @"视频没有可读取的画面"; });
+        return;
+    }
+
+    AVAssetImageGenerator *generator = [[AVAssetImageGenerator alloc] initWithAsset:asset];
+    generator.appliesPreferredTrackTransform = YES;
+    generator.maximumSize = CGSizeMake(1440.0, 1440.0);
+    generator.requestedTimeToleranceBefore = CMTimeMake(1, 15);
+    generator.requestedTimeToleranceAfter = CMTimeMake(1, 15);
+
+    const double framesPerSecond = 10.0;
+    NSUInteger frameCount = (NSUInteger)floor(duration * framesPerSecond);
+    if (frameCount < 2) frameCount = 2;
+    if (frameCount > 600) frameCount = 600;
+
+    dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"正在提取视频帧…"; });
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSUInteger written = 0;
+        for (NSUInteger index = 0; index < frameCount; index++) {
+            @autoreleasepool {
+                CMTime time = CMTimeMakeWithSeconds((double)index / framesPerSecond, 600);
+                CGImageRef image = [generator copyCGImageAtTime:time actualTime:NULL error:NULL];
+                if (!image) continue;
+                NSString *path = [directory stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"frame-%05lu.jpg", (unsigned long)index]];
+                NSURL *url = [NSURL fileURLWithPath:path];
+                CGImageDestinationRef destination = CGImageDestinationCreateWithURL(
+                    (__bridge CFURLRef)url, (__bridge CFStringRef)@"public.jpeg", 1, NULL);
+                if (destination) {
+                    NSDictionary *properties = @{
+                        (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.78
+                    };
+                    CGImageDestinationAddImage(destination, image, (__bridge CFDictionaryRef)properties);
+                    if (CGImageDestinationFinalize(destination)) {
+                        chmod(path.fileSystemRepresentation, 0644);
+                        written++;
+                    }
+                    CFRelease(destination);
+                }
+                CGImageRelease(image);
+            }
+            if (index % 10 == 0) {
+                NSUInteger percent = (NSUInteger)((double)(index + 1) * 100.0 / (double)frameCount);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self->_statusLabel.text = [NSString stringWithFormat:@"正在提取视频帧 · %lu%%", (unsigned long)percent];
+                });
+            }
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (written < 2) {
+                [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
+                VCamSetSetting(VCamFramesPathKey, nil);
+                self->_statusLabel.text = @"视频帧提取失败";
+                [self refreshStatus];
+                return;
+            }
+            VCamSetSetting(VCamFramesPathKey, directory);
+            [self finishImportAtPath:sourcePath mediaType:@"video" filename:filename];
+            self->_statusLabel.text = [NSString stringWithFormat:@"视频已就绪 · %lu 帧", (unsigned long)written];
+        });
     });
 }
 
@@ -1045,10 +1152,9 @@ static NSString *VCamLocalizedState(NSString *state) {
         }
 
         if ([typeIdentifier isEqualToString:VCamMovieTypeIdentifier]) {
-            NSString *optimizedFilename = [[filename stringByDeletingPathExtension] stringByAppendingString:@"-optimized.mp4"];
-            NSString *optimizedPath = [directory stringByAppendingPathComponent:optimizedFilename];
-            [self optimizeVideoAtPath:destination outputPath:optimizedPath filename:optimizedFilename];
+            [self extractFramesFromVideoAtPath:destination filename:filename];
         } else {
+            VCamSetSetting(VCamFramesPathKey, nil);
             [self finishImportAtPath:destination mediaType:@"image" filename:filename];
         }
     }];

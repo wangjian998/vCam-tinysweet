@@ -17,7 +17,8 @@
 typedef NS_ENUM(NSUInteger, VCamMode) {
     VCamModeNone = 0,
     VCamModeImage,
-    VCamModeVideo
+    VCamModeVideo,
+    VCamModeFrames
 };
 
 static NSObject *sLock = nil;
@@ -51,6 +52,15 @@ static NSUInteger sLoadFailureCount = 0;
 static CFTimeInterval sLastCameraFrameAt = 0.0;
 static BOOL sVideoPlaybackPausedByUser = NO;
 static BOOL sVideoPausedForCameraIdle = NO;
+// Frame-sequence mode: the menu process pre-decodes the clip into JPEG frames, so
+// the camera service only ever touches ImageIO (the path that already works for
+// still photos) and never hosts an AVPlayer inside mediaserverd.
+static NSArray<NSString *> *sFramePaths = nil;
+static NSString *sLoadedFramesPath = nil;
+static NSUInteger sFrameIndex = 0;
+static UIImage *sFrameImage = nil;
+static dispatch_source_t sFrameTimer = nil;
+static const CGFloat sFrameInterval = 1.0 / 10.0;
 
 static void VCamEnsureState(void) {
     dispatch_once(&sLockOnce, ^{
@@ -78,6 +88,70 @@ static void VCamStopVideoFramePumpLocked(void) {
         dispatch_source_cancel(sVideoFrameTimer);
         sVideoFrameTimer = nil;
     }
+}
+
+static void VCamStopFrameTimerLocked(void) {
+    if (sFrameTimer) {
+        dispatch_source_cancel(sFrameTimer);
+        sFrameTimer = nil;
+    }
+}
+
+static NSArray<NSString *> *VCamCollectFramePaths(NSString *directory) {
+    NSArray<NSString *> *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    for (NSString *name in [names sortedArrayUsingSelector:@selector(compare:)]) {
+        if ([name.pathExtension.lowercaseString isEqualToString:@"jpg"]) {
+            [paths addObject:[directory stringByAppendingPathComponent:name]];
+        }
+    }
+    return paths;
+}
+
+static UIImage *VCamDecodeFrameFile(NSString *path) {
+    if (path.length == 0) return nil;
+    CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
+    if (!source) return nil;
+    NSDictionary *options = @{
+        (__bridge NSString *)kCGImageSourceShouldCache: @YES,
+        (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES
+    };
+    CGImageRef imageRef = CGImageSourceCreateImageAtIndex(source, 0, (__bridge CFDictionaryRef)options);
+    CFRelease(source);
+    if (!imageRef) return nil;
+    UIImage *image = [UIImage imageWithCGImage:imageRef scale:1.0 orientation:UIImageOrientationUp];
+    CGImageRelease(imageRef);
+    return image;
+}
+
+static void VCamStartFrameSequenceLocked(void) {
+    if (sFrameTimer || sFramePaths.count == 0 || !sEnabled) return;
+    if ([VCamCopySetting(VCamVideoPausedKey) boolValue]) return;
+
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, sVideoFrameQueue);
+    if (!timer) return;
+    sFrameTimer = timer;
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, 0),
+                              (uint64_t)(sFrameInterval * (CGFloat)NSEC_PER_SEC),
+                              2 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        @autoreleasepool {
+            NSString *nextPath = nil;
+            @synchronized (sLock) {
+                if (sCurrentMode != VCamModeFrames || !sEnabled || sFramePaths.count == 0) return;
+                sFrameIndex = (sFrameIndex + 1) % sFramePaths.count;
+                nextPath = sFramePaths[sFrameIndex];
+            }
+            UIImage *nextFrame = VCamDecodeFrameFile(nextPath);
+            if (!nextFrame) return;
+            @synchronized (sLock) {
+                if (sCurrentMode != VCamModeFrames) return;
+                sFrameImage = nextFrame;
+            }
+        }
+    });
+    dispatch_resume(timer);
 }
 
 // Reject placeholder / not-yet-decoded frames. A black frame accepted here is
@@ -423,6 +497,9 @@ void loadReplacementMedia(void) {
         id pathValue = VCamCopySetting(VCamMediaPathKey);
         NSString *observedPath = [pathValue isKindOfClass:[NSString class]] ? [(NSString *)pathValue copy] : nil;
         NSString *observedType = VCamCopySetting(VCamMediaTypeKey);
+        id framesValue = VCamCopySetting(VCamFramesPathKey);
+        NSString *framesPath = [framesValue isKindOfClass:[NSString class]] ? [(NSString *)framesValue copy] : nil;
+        if (framesPath.length == 0 && sLoadedFramesPath) sLoadedFramesPath = nil;
         VCamSetRuntimeStatus(@"mediaSelectionReceived", @(observedPath.length > 0));
         VCamSetRuntimeStatus(@"mediaSelectionTransport", @"Darwin Notify");
         VCamSetRuntimeStatus(@"mediaSelectionFilename", observedPath.lastPathComponent ?: @"");
@@ -432,6 +509,10 @@ void loadReplacementMedia(void) {
             if (sCurrentMode == VCamModeVideo) {
                 [sVideoPlayer pause];
                 VCamStopVideoFramePumpLocked();
+                VCamSetRuntimeStatus(@"videoFramePump", @"paused-replacement-disabled");
+            }
+            if (sFrameTimer) {
+                VCamStopFrameTimerLocked();
                 VCamSetRuntimeStatus(@"videoFramePump", @"paused-replacement-disabled");
             }
             VCamSetRuntimeStatus(@"replacementRendered", @NO);
@@ -445,6 +526,74 @@ void loadReplacementMedia(void) {
             VCamSetRuntimeStatus(@"mediaDetail", @"相机服务尚未收到所选素材路径");
             return;
         }
+
+        // Frame-sequence mode wins over the AVPlayer path: JPEG frames are decoded
+        // with ImageIO only, the one pipeline already proven to work in this daemon.
+        if (framesPath.length > 0) {
+            if (![framesPath isEqualToString:sLoadedFramesPath]) {
+                sLoadedFramesPath = [framesPath copy];
+                sLoadedPath = nil;
+                sCurrentMode = VCamModeNone;
+                sReplacementImage = nil;
+                VCamStopVideoPlaybackLocked();
+                VCamStopFrameTimerLocked();
+                sFramePaths = nil;
+                sFrameImage = nil;
+                VCamSetRuntimeStatus(@"replacementRendered", @NO);
+                VCamSetRuntimeStatus(@"mediaState", @"loading");
+                VCamSetRuntimeStatus(@"mediaDetail", @"正在加载视频帧序列");
+                VCamSetRuntimeStatus(@"videoFramePump", @"frames-loading");
+                sLoadGeneration++;
+                NSUInteger frameGeneration = sLoadGeneration;
+                NSString *directory = [framesPath copy];
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    @autoreleasepool {
+                        NSArray<NSString *> *paths = VCamCollectFramePaths(directory);
+                        UIImage *firstFrame = paths.count ? VCamDecodeFrameFile(paths.firstObject) : nil;
+                        @synchronized (sLock) {
+                            if (frameGeneration != sLoadGeneration) return;
+                            if (![directory isEqualToString:sLoadedFramesPath]) return;
+                            if (paths.count == 0 || !firstFrame) {
+                                sLoadedFramesPath = nil;
+                                VCamSetRuntimeStatus(@"mediaState", @"load-failed");
+                                VCamSetRuntimeStatus(@"mediaDetail", @"视频帧序列为空，已回退到视频解码");
+                                VCamSetRuntimeStatus(@"videoFramePump", @"frames-failed");
+                                return;
+                            }
+                            sFramePaths = paths;
+                            sFrameIndex = 0;
+                            sFrameImage = firstFrame;
+                            sCurrentMode = VCamModeFrames;
+                            sIsLoading = NO;
+                            VCamSetRuntimeStatus(@"mediaState", @"loaded-frames");
+                            VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"视频帧序列已就绪（%lu 帧）", (unsigned long)paths.count]);
+                            if ([VCamCopySetting(VCamVideoPausedKey) boolValue]) {
+                                VCamSetRuntimeStatus(@"videoFramePump", @"paused-by-user");
+                            } else {
+                                VCamSetRuntimeStatus(@"videoFramePump", @"frames");
+                                VCamStartFrameSequenceLocked();
+                            }
+                        }
+                    }
+                });
+                return;
+            }
+
+            if (sCurrentMode == VCamModeFrames) {
+                if (videoPaused) {
+                    if (sFrameTimer) {
+                        VCamStopFrameTimerLocked();
+                        VCamSetRuntimeStatus(@"videoFramePump", @"paused-by-user");
+                    }
+                } else if (!sFrameTimer) {
+                    VCamStartFrameSequenceLocked();
+                    VCamSetRuntimeStatus(@"videoFramePump", @"frames");
+                }
+                return;
+            }
+            return;
+        }
+
         newPath = observedPath;
         if ([newPath isEqualToString:sLoadedPath]) {
             if (sCurrentMode == VCamModeVideo && sVideoPlayer) {
@@ -555,6 +704,7 @@ void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
     VCamEnsureState();
 
     UIImage *replacementImage = nil;
+    UIImage *frameSequenceImage = nil;
     CGAffineTransform videoTransform = CGAffineTransformIdentity;
     VCamMode mode = VCamModeNone;
     CGFloat offsetXValue = 0.0;
@@ -568,6 +718,7 @@ void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
         if (!sEnabled || sCurrentMode == VCamModeNone || !sRenderContext) return;
         mode = sCurrentMode;
         replacementImage = sReplacementImage;
+        frameSequenceImage = sFrameImage;
         videoTransform = sVideoPreferredTransform;
         offsetXValue = sOffsetX;
         offsetYValue = sOffsetY;
@@ -581,6 +732,8 @@ void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
     CVPixelBufferRef videoBuffer = NULL;
     if (mode == VCamModeImage && replacementImage.CGImage) {
         source = [CIImage imageWithCGImage:replacementImage.CGImage];
+    } else if (mode == VCamModeFrames && frameSequenceImage.CGImage) {
+        source = [CIImage imageWithCGImage:frameSequenceImage.CGImage];
     } else if (mode == VCamModeVideo) {
         // Frame extraction happens on sVideoFrameQueue. Camera delivery only
         // retains the latest frame, avoiding AVPlayer synchronization on this hot path.
