@@ -447,36 +447,43 @@ static void VCamStartReaderPumpLocked(void) {
                 dispatch_async(sVideoFrameQueue, ^{
                     @autoreleasepool {
                         BOOL rebuilt = NO;
+                        AVAssetReader *previousReader = nil;
+                        AVAssetReaderOutput *previousOutput = nil;
+                        NSString *previousPath = nil;
                         @synchronized (sReaderLock) {
                             if (sEnabled && sCurrentMode == VCamModeReader) {
-                                VCamCloseReaderLocked();
+                                // Build the next pass first and swap afterwards: tearing the old
+                                // reader down up front releases the IOSurfaces the still-displayed
+                                // frame came from, which renders black until the new pass starts.
+                                previousReader = sReader;
+                                previousOutput = sReaderOutput;
+                                previousPath = sReaderPath;
+                                sReader = nil;
+                                sReaderOutput = nil;
                                 rebuilt = VCamBuildReaderLocked(path);
+                                if (!rebuilt) {
+                                    sReader = previousReader;
+                                    sReaderOutput = previousOutput;
+                                    sReaderPath = previousPath;
+                                }
                             }
                         }
-
                         if (rebuilt) {
+                            if (previousReader) [previousReader cancelReading];
                             sReaderRestartFailures = 0;
                             sReaderRestartPending = NO;
+                            VCamSetRuntimeStatus(@"videoFramePump", @"decoder");
                             return;
                         }
 
+                        // Never drop out of reader mode here: leaving the last decoded frame on
+                        // screen is far better than going black. Just back off before retrying.
                         sReaderRestartFailures++;
                         sReaderRestartPending = NO;
-                        if (sReaderRestartFailures < 4) return;
-
-                        // Loop rebuild keeps failing; stop decoding instead of hammering the
-                        // daemon, and hand over to the JPEG frame sequence if one exists.
-                        sReaderRestartFailures = 0;
-                        sReaderFailedPath = [path copy];
-                        @synchronized (sReaderLock) { VCamStopReaderLocked(); }
-                        @synchronized (sLock) {
-                            if (sCurrentMode == VCamModeReader) {
-                                sCurrentMode = VCamModeNone;
-                                sLoadedFramesPath = nil;
-                                VCamSetRuntimeStatus(@"videoFramePump", @"stopped");
-                                VCamSetRuntimeStatus(@"videoDecodeMode", @"frame-sequence");
-                                VCamSetRuntimeStatus(@"mediaDetail", @"视频循环失败，已回退到帧序列");
-                            }
+                        if (sReaderRestartFailures >= 4) {
+                            sReaderRestartFailures = 0;
+                            sLastReaderRestartAt = CACurrentMediaTime() + 1.5;
+                            VCamSetRuntimeStatus(@"mediaDetail", @"视频循环重试中，画面停在上一帧");
                         }
                     }
                 });
