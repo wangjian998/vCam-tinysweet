@@ -72,6 +72,7 @@ static dispatch_source_t sReaderTimer = nil;
 static NSString *sReaderPath = nil;
 static NSString *sReaderFailedPath = nil;
 static BOOL sReaderStarting = NO;
+static CGAffineTransform sReaderPreferredTransform = {1, 0, 0, 1, 0, 0};
 
 static void VCamEnsureState(void) {
     dispatch_once(&sLockOnce, ^{
@@ -314,10 +315,11 @@ static BOOL VCamBuildReaderLocked(NSString *path) {
     if (!CMTIME_IS_NUMERIC(asset.duration) || CMTimeGetSeconds(asset.duration) <= 0.0) return NO;
 
     CGAffineTransform preferred = track.preferredTransform;
-    CGRect transformed = CGRectApplyAffineTransform(
-        CGRectMake(0.0, 0.0, track.naturalSize.width, track.naturalSize.height), preferred);
-    CGFloat width = fabs(transformed.size.width);
-    CGFloat height = fabs(transformed.size.height);
+    // Keep the decoder output in the track's stored (unrotated) orientation and let
+    // the renderer apply preferredTransform, exactly like the photo path. Baking the
+    // rotation into the composition made preview and still capture disagree.
+    CGFloat width = fabs(track.naturalSize.width);
+    CGFloat height = fabs(track.naturalSize.height);
     if (width < 2.0 || height < 2.0) return NO;
 
     CGFloat scale = MIN(1.0, 1280.0 / MAX(width, height));
@@ -332,9 +334,10 @@ static BOOL VCamBuildReaderLocked(NSString *path) {
     instruction.timeRange = CMTimeRangeMake(kCMTimeZero, asset.duration);
     AVMutableVideoCompositionLayerInstruction *layerInstruction =
         [AVMutableVideoCompositionLayerInstruction videoCompositionLayerInstructionWithAssetTrack:track];
-    [layerInstruction setTransform:preferred atTime:kCMTimeZero];
+    [layerInstruction setTransform:CGAffineTransformIdentity atTime:kCMTimeZero];
     instruction.layerInstructions = @[layerInstruction];
     composition.instructions = @[instruction];
+    sReaderPreferredTransform = preferred;
 
     NSError *error = nil;
     AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&error];
@@ -724,7 +727,7 @@ void loadReplacementMedia(void) {
                                 sFrameImage = nil;
                                 sLoadedFramesPath = nil;
                                 VCamStopVideoPlaybackLocked();
-                                sVideoPreferredTransform = CGAffineTransformIdentity;
+                                sVideoPreferredTransform = sReaderPreferredTransform;
                                 sCurrentMode = VCamModeReader;
                                 VCamSetRuntimeStatus(@"videoDecodeMode", @"hardware-decoder");
                                 VCamSetRuntimeStatus(@"mediaState", @"loaded-video");
@@ -920,6 +923,7 @@ void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
 
     UIImage *replacementImage = nil;
     UIImage *frameSequenceImage = nil;
+    CVPixelBufferRef videoBuffer = NULL;
     CGAffineTransform videoTransform = CGAffineTransformIdentity;
     VCamMode mode = VCamModeNone;
     CGFloat offsetXValue = 0.0;
@@ -941,40 +945,39 @@ void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
         rotationValue = sRotation;
         renderContext = sRenderContext;
         renderColorSpace = sRenderColorSpace;
+        if ((mode == VCamModeVideo || mode == VCamModeReader) && sCurrentVideoBuffer) {
+            videoBuffer = sCurrentVideoBuffer;
+            CVPixelBufferRetain(videoBuffer);
+        }
     }
 
     CIImage *source = nil;
-    CVPixelBufferRef videoBuffer = NULL;
     if (mode == VCamModeImage && replacementImage.CGImage) {
         source = [CIImage imageWithCGImage:replacementImage.CGImage];
     } else if (mode == VCamModeFrames && frameSequenceImage.CGImage) {
         source = [CIImage imageWithCGImage:frameSequenceImage.CGImage];
     } else if (mode == VCamModeVideo || mode == VCamModeReader) {
-        // Frame extraction happens on sVideoFrameQueue. Camera delivery only
-        // retains the latest frame, avoiding AVPlayer synchronization on this hot path.
-        @synchronized (sLock) {
-            if (sCurrentVideoBuffer) {
-                videoBuffer = sCurrentVideoBuffer;
-                CVPixelBufferRetain(videoBuffer);
-            }
-        }
         if (videoBuffer) {
             source = [CIImage imageWithCVPixelBuffer:videoBuffer];
             // AVPlayerItemVideoOutput hands back 32BGRA frames whose alpha is not
             // guaranteed to be 1. Premultiplied compositing over the black backdrop
             // then renders a fully black frame, so force the source opaque here.
-            source = [source imageByApplyingFilter:@"CIColorMatrix"
-                                withInputParameters:@{
-                @"inputRVector":    [CIVector vectorWithX:1 Y:0 Z:0 W:0],
-                @"inputGVector":    [CIVector vectorWithX:0 Y:1 Z:0 W:0],
-                @"inputBVector":    [CIVector vectorWithX:0 Y:0 Z:1 W:0],
-                @"inputAVector":    [CIVector vectorWithX:0 Y:0 Z:0 W:0],
-                @"inputBiasVector": [CIVector vectorWithX:0 Y:0 Z:0 W:1]
-            }];
-            // CIColorMatrix returns an infinite-extent image; crop back to the real
-            // frame so the fit/zoom math below still works on the video extent.
-            source = [source imageByCroppingToRect:CGRectMake(0, 0,
-                CVPixelBufferGetWidth(videoBuffer), CVPixelBufferGetHeight(videoBuffer))];
+            // Decoder output is well-formed BGRA, so that extra filter is skipped
+            // there to keep the per-frame GPU cost down.
+            if (mode == VCamModeVideo) {
+                source = [source imageByApplyingFilter:@"CIColorMatrix"
+                                    withInputParameters:@{
+                    @"inputRVector":    [CIVector vectorWithX:1 Y:0 Z:0 W:0],
+                    @"inputGVector":    [CIVector vectorWithX:0 Y:1 Z:0 W:0],
+                    @"inputBVector":    [CIVector vectorWithX:0 Y:0 Z:1 W:0],
+                    @"inputAVector":    [CIVector vectorWithX:0 Y:0 Z:0 W:0],
+                    @"inputBiasVector": [CIVector vectorWithX:0 Y:0 Z:0 W:1]
+                }];
+                // CIColorMatrix returns an infinite-extent image; crop back to the real
+                // frame so the fit/zoom math below still works on the video extent.
+                source = [source imageByCroppingToRect:CGRectMake(0, 0,
+                    CVPixelBufferGetWidth(videoBuffer), CVPixelBufferGetHeight(videoBuffer))];
+            }
             if (!CGAffineTransformIsIdentity(videoTransform)) {
                 source = [source imageByApplyingTransform:videoTransform];
             }

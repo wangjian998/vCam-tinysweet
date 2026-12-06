@@ -108,6 +108,10 @@ static CGFloat VCamCurrentZoomStep(void) {
 static NSString * const VCamMovieTypeIdentifier = @"public.movie";
 static NSString * const VCamImageTypeIdentifier = @"public.image";
 static NSString * const VCamOffsetCoordinateVersionKey = @"OffsetCoordinateVersion";
+// Plays the selected clip's own audio track through the speaker from SpringBoard.
+// The camera pipeline carries no audio, and the microphone capture path is separate,
+// so this only makes the sound audible locally; it does not feed the app's audio.
+static NSString * const VCamAudioPlaybackKey = @"AudioPlayback";
 
 // Older builds stored Y in Core Image's Y-up coordinate space. New builds
 // store both offsets in screen coordinates (UIKit's Y-down space), so migrate
@@ -172,6 +176,8 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     UIButton *_videoButton;
     UIButton *_logsButton;
     UIButton *_settingsButton;
+    UIButton *_audioButton;
+    AVAudioPlayer *_audioPlayer;
     UIStackView *_settingsContainer;
     UILabel *_movementStepLabel;
     UILabel *_zoomStepLabel;
@@ -306,6 +312,9 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 
     _settingsButton = VCamMakeButton(@"设置", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(toggleSettings));
     [stack addArrangedSubview:_settingsButton];
+
+    _audioButton = VCamMakeButton(@"播放视频原声: 关", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(toggleAudioPlayback));
+    [stack addArrangedSubview:_audioButton];
 
     UIStackView *settingsStack = [[UIStackView alloc] init];
     settingsStack.axis = UILayoutConstraintAxisVertical;
@@ -780,6 +789,8 @@ static NSString *VCamLocalizedState(NSString *state) {
     _diagnosticLabel.text = [self diagnosticText];
     [self updateControlVisibilityButton];
     [self updateVideoButton];
+    [self updateAudioButton];
+    [self refreshAudioPlayback];
 }
 
 - (void)toggleLogs {
@@ -821,6 +832,68 @@ static NSString *VCamLocalizedState(NSString *state) {
 
 - (void)closeMenu {
     [VCamMenuPresenter hideMenu];
+}
+
+- (void)updateAudioButton {
+    if (!_audioButton) return;
+    NSString *mediaType = VCamCopySetting(VCamMediaTypeKey);
+    BOOL isVideo = [mediaType isKindOfClass:NSString.class] && [mediaType isEqualToString:@"video"];
+    BOOL on = [VCamCopySetting(VCamAudioPlaybackKey) boolValue] && isVideo;
+    [_audioButton setTitle:(on ? @"播放视频原声: 开" : @"播放视频原声: 关") forState:UIControlStateNormal];
+    _audioButton.enabled = isVideo;
+    _audioButton.alpha = isVideo ? 1.0 : 0.35;
+}
+
+- (void)stopAudioPlayback {
+    if (_audioPlayer) {
+        [_audioPlayer stop];
+        _audioPlayer = nil;
+    }
+}
+
+- (void)refreshAudioPlayback {
+    BOOL wantsAudio = [VCamCopySetting(VCamAudioPlaybackKey) boolValue];
+    BOOL enabled = [VCamCopySetting(VCamEnabledKey) boolValue];
+    NSString *mediaType = VCamCopySetting(VCamMediaTypeKey);
+    id pathValue = VCamCopySetting(VCamMediaPathKey);
+    BOOL isVideo = [mediaType isKindOfClass:NSString.class] && [mediaType isEqualToString:@"video"];
+    NSString *path = [pathValue isKindOfClass:NSString.class] ? pathValue : nil;
+
+    if (!wantsAudio || !enabled || !isVideo || path.length == 0) {
+        if (_audioPlayer.playing) [_audioPlayer pause];
+        return;
+    }
+    if (_audioPlayer && [_audioPlayer.url.path isEqualToString:path]) {
+        if (!_audioPlayer.playing) [_audioPlayer play];
+        return;
+    }
+
+    [self stopAudioPlayback];
+    NSError *error = nil;
+    _audioPlayer = [[AVAudioPlayer alloc] initWithContentsOfURL:[NSURL fileURLWithPath:path] error:&error];
+    if (!_audioPlayer) {
+        NSLog(@"[VCam] audio playback unavailable: %@", error);
+        return;
+    }
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    [session setCategory:AVAudioSessionCategoryPlayback
+             withOptions:AVAudioSessionCategoryOptionMixWithOthers
+                   error:nil];
+    [session setActive:YES error:nil];
+    _audioPlayer.numberOfLoops = -1;
+    _audioPlayer.volume = 1.0;
+    [_audioPlayer play];
+}
+
+- (void)toggleAudioPlayback {
+    NSString *mediaType = VCamCopySetting(VCamMediaTypeKey);
+    if (![mediaType isKindOfClass:NSString.class] || ![mediaType isEqualToString:@"video"]) return;
+    BOOL on = [VCamCopySetting(VCamAudioPlaybackKey) boolValue];
+    VCamSetSetting(VCamAudioPlaybackKey, @(!on));
+    if (on) [self stopAudioPlayback];
+    [self refreshAudioPlayback];
+    [self updateAudioButton];
+    [self refreshStatus];
 }
 
 - (void)chooseMedia {
