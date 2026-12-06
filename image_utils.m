@@ -316,8 +316,14 @@ static BOOL VCamBuildReaderLocked(NSString *path) {
     NSURL *url = [NSURL fileURLWithPath:path];
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{ AVURLAssetPreferPreciseDurationAndTimingKey: @NO }];
     AVAssetTrack *track = [[asset tracksWithMediaType:AVMediaTypeVideo] firstObject];
-    if (!track) return NO;
-    if (!CMTIME_IS_NUMERIC(asset.duration) || CMTimeGetSeconds(asset.duration) <= 0.0) return NO;
+    if (!track) {
+        VCamSetRuntimeStatus(@"readerBuildError", @"视频中没有画面轨道");
+        return NO;
+    }
+    if (!CMTIME_IS_NUMERIC(asset.duration) || CMTimeGetSeconds(asset.duration) <= 0.0) {
+        VCamSetRuntimeStatus(@"readerBuildError", @"视频时长无效或文件不可读");
+        return NO;
+    }
 
     CGAffineTransform preferred = track.preferredTransform;
     // Keep the decoder output in the track's stored (unrotated) orientation and let
@@ -791,9 +797,15 @@ void loadReplacementMedia(void) {
             });
         }
 
-        // Frame-sequence mode wins over the AVPlayer path: JPEG frames are decoded
-        // with ImageIO only, the one pipeline already proven to work in this daemon.
-        if (framesPath.length > 0 && sCurrentMode != VCamModeReader) {
+        // The JPEG frame sequence is only a fallback. For a video selection the decoder
+        // path above is started in this same pass, and preparing the frame sequence here
+        // bumps sLoadGeneration, which makes that decoder job consider itself stale and
+        // tear itself down. So skip the frame sequence while the decoder can still handle
+        // this clip; it takes over only after the decoder has actually failed for it.
+        BOOL decoderOwnsVideo = isVideoSelection &&
+            (observedPath.length > 0) &&
+            ![observedPath isEqualToString:sReaderFailedPath];
+        if (framesPath.length > 0 && sCurrentMode != VCamModeReader && !decoderOwnsVideo) {
             if (![framesPath isEqualToString:sLoadedFramesPath]) {
                 sLoadedFramesPath = [framesPath copy];
                 sLoadedPath = nil;
@@ -1056,11 +1068,15 @@ void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
     if (fabs(radians) > 0.0001) source = [source imageByApplyingTransform:CGAffineTransformMakeRotation(radians)];
 
     CGRect rotatedExtent = source.extent;
-    // Landscape-stored video frames come out sideways inside the camera preview buffer
-    // (preview shows horizontal while the still capture reads vertical). Rotate them a
-    // quarter turn here so preview and capture agree and both read upright.
-    if ((mode == VCamModeReader || mode == VCamModeVideo) &&
-        rotatedExtent.size.width > rotatedExtent.size.height) {
+    // Preview frames and still-capture frames do not share an orientation convention:
+    // the preview buffer is shown as delivered, while the still buffer is rotated a
+    // quarter turn when it is saved. So the live preview wants portrait content and
+    // the still capture wants sensor-native (landscape) content. Pick the rotation
+    // from the buffer we are drawing into instead of from the media itself.
+    BOOL previewBuffer = ((double)targetWidth * (double)targetHeight) <= 4000000.0;
+    BOOL wantLandscape = !previewBuffer;
+    BOOL contentLandscape = rotatedExtent.size.width > rotatedExtent.size.height;
+    if (contentLandscape != wantLandscape) {
         source = [source imageByApplyingTransform:CGAffineTransformMakeRotation((CGFloat)M_PI_2)];
         rotatedExtent = source.extent;
         source = [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-rotatedExtent.origin.x,
