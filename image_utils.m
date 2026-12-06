@@ -80,6 +80,28 @@ static void VCamStopVideoFramePumpLocked(void) {
     }
 }
 
+// Reject placeholder / not-yet-decoded frames. A black frame accepted here is
+// redrawn on every camera callback, which shows up as a fully black preview.
+static BOOL VCamPixelBufferHasContent(CVPixelBufferRef buffer) {
+    if (!buffer) return NO;
+    if (CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return YES;
+    BOOL hasContent = NO;
+    uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(buffer);
+    if (base) {
+        size_t bytesPerRow = CVPixelBufferGetBytesPerRow(buffer);
+        size_t height = CVPixelBufferGetHeight(buffer);
+        size_t width = CVPixelBufferGetWidth(buffer);
+        uint64_t sum = 0;
+        for (size_t y = height / 2; y < MIN(height, height / 2 + 8); y++) {
+            uint8_t *row = base + y * bytesPerRow;
+            for (size_t x = 0; x + 3 < MIN(width, 256); x += 4) sum += row[x] + row[x + 1] + row[x + 2];
+        }
+        hasContent = sum > 0;
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    return hasContent;
+}
+
 // Pull decoded frames away from BWNodeOutput's real-time camera callback.
 // The camera callback only consumes the newest cached pixel buffer; it never
 // asks AVPlayer to decode or synchronize a frame itself.
@@ -116,6 +138,11 @@ static void VCamStartVideoFramePumpLocked(void) {
             output = sVideoOutput;
         }
 
+        if (player.timeControlStatus != AVPlayerTimeControlStatusPlaying
+            && ![VCamCopySetting(VCamVideoPausedKey) boolValue]) {
+            [player play];
+        }
+
         AVPlayerItem *activeItem = player.currentItem;
         if (player.status == AVPlayerStatusFailed || activeItem.status == AVPlayerItemStatusFailed) {
             NSString *failureDetail = activeItem.error.localizedDescription ?: player.error.localizedDescription ?: @"AVPlayer reported a playback failure";
@@ -143,6 +170,7 @@ static void VCamStartVideoFramePumpLocked(void) {
 
         CVPixelBufferRef nextBuffer = [output copyPixelBufferForItemTime:itemTime itemTimeForDisplay:NULL];
         if (!nextBuffer) return;
+        if (!VCamPixelBufferHasContent(nextBuffer)) { CVPixelBufferRelease(nextBuffer); return; }
 
         BOOL accepted = NO;
         @synchronized (sLock) {
@@ -564,10 +592,29 @@ void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
         }
         if (videoBuffer) {
             source = [CIImage imageWithCVPixelBuffer:videoBuffer];
+            // AVPlayerItemVideoOutput hands back 32BGRA frames whose alpha is not
+            // guaranteed to be 1. Premultiplied compositing over the black backdrop
+            // then renders a fully black frame, so force the source opaque here.
+            source = [source imageByApplyingFilter:@"CIColorMatrix"
+                                withInputParameters:@{
+                @"inputRVector":    [CIVector vectorWithX:1 Y:0 Z:0 W:0],
+                @"inputGVector":    [CIVector vectorWithX:0 Y:1 Z:0 W:0],
+                @"inputBVector":    [CIVector vectorWithX:0 Y:0 Z:1 W:0],
+                @"inputAVector":    [CIVector vectorWithX:0 Y:0 Z:0 W:0],
+                @"inputBiasVector": [CIVector vectorWithX:0 Y:0 Z:0 W:1]
+            }];
+            // CIColorMatrix returns an infinite-extent image; crop back to the real
+            // frame so the fit/zoom math below still works on the video extent.
+            source = [source imageByCroppingToRect:CGRectMake(0, 0,
+                CVPixelBufferGetWidth(videoBuffer), CVPixelBufferGetHeight(videoBuffer))];
             if (!CGAffineTransformIsIdentity(videoTransform)) {
                 source = [source imageByApplyingTransform:videoTransform];
             }
             CGRect videoExtent = source.extent;
+            if (videoExtent.size.width <= 0 || videoExtent.size.height <= 0) {
+                CVPixelBufferRelease(videoBuffer);
+                return;
+            }
             source = [source imageByApplyingTransform:CGAffineTransformMakeTranslation(-videoExtent.origin.x, -videoExtent.origin.y)];
         }
     }
