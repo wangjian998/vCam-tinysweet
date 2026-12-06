@@ -18,7 +18,8 @@ typedef NS_ENUM(NSUInteger, VCamMode) {
     VCamModeNone = 0,
     VCamModeImage,
     VCamModeVideo,
-    VCamModeFrames
+    VCamModeFrames,
+    VCamModeReader
 };
 
 static NSObject *sLock = nil;
@@ -61,6 +62,16 @@ static NSUInteger sFrameIndex = 0;
 static UIImage *sFrameImage = nil;
 static dispatch_source_t sFrameTimer = nil;
 static const CGFloat sFrameInterval = 1.0 / 20.0;
+// Decoder mode: AVAssetReader drives VideoToolbox directly and hands back
+// IOSurface-backed pixel buffers, so frames reach the renderer as GPU textures
+// with no JPEG decode and no per-frame CPU upload.
+static NSObject *sReaderLock = nil;
+static AVAssetReader *sReader = nil;
+static AVAssetReaderOutput *sReaderOutput = nil;
+static dispatch_source_t sReaderTimer = nil;
+static NSString *sReaderPath = nil;
+static NSString *sReaderFailedPath = nil;
+static BOOL sReaderStarting = NO;
 
 static void VCamEnsureState(void) {
     dispatch_once(&sLockOnce, ^{
@@ -70,6 +81,7 @@ static void VCamEnsureState(void) {
             kCIContextCacheIntermediates: @NO
         }];
         sRenderColorSpace = CGColorSpaceCreateDeviceRGB();
+        sReaderLock = [[NSObject alloc] init];
         dispatch_queue_attr_t videoQueueAttributes = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
         sVideoFrameQueue = dispatch_queue_create("com.tinysweet.vcam.video-frame-pump", videoQueueAttributes);
@@ -269,6 +281,151 @@ static void VCamStartVideoFramePumpLocked(void) {
                 }
             }
         }
+        }
+    });
+    dispatch_resume(timer);
+}
+
+// MARK: - Decoder path (AVAssetReader + VideoToolbox)
+
+static void VCamCloseReaderLocked(void) {
+    if (sReader) {
+        [sReader cancelReading];
+        sReader = nil;
+    }
+    sReaderOutput = nil;
+}
+
+static void VCamStopReaderLocked(void) {
+    if (sReaderTimer) {
+        dispatch_source_cancel(sReaderTimer);
+        sReaderTimer = nil;
+    }
+    VCamCloseReaderLocked();
+    sReaderPath = nil;
+}
+
+static BOOL VCamBuildReaderLocked(NSString *path) {
+    if (path.length == 0) return NO;
+    NSURL *url = [NSURL fileURLWithPath:path];
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{ AVURLAssetPreferPreciseDurationAndTimingKey: @NO }];
+    AVAssetTrack *track = [[asset tracksWithMediaType:AVMediaTypeVideo] firstObject];
+    if (!track) return NO;
+    if (!CMTIME_IS_NUMERIC(asset.duration) || CMTimeGetSeconds(asset.duration) <= 0.0) return NO;
+
+    CGAffineTransform preferred = track.preferredTransform;
+    CGRect transformed = CGRectApplyAffineTransform(
+        CGRectMake(0.0, 0.0, track.naturalSize.width, track.naturalSize.height), preferred);
+    CGFloat width = fabs(transformed.size.width);
+    CGFloat height = fabs(transformed.size.height);
+    if (width < 2.0 || height < 2.0) return NO;
+
+    CGFloat scale = MIN(1.0, 1280.0 / MAX(width, height));
+    CGFloat outputWidth = floor(width * scale / 2.0) * 2.0;
+    CGFloat outputHeight = floor(height * scale / 2.0) * 2.0;
+    if (outputWidth < 2.0 || outputHeight < 2.0) return NO;
+
+    AVMutableVideoComposition *composition = [AVMutableVideoComposition videoComposition];
+    composition.renderSize = CGSizeMake(outputWidth, outputHeight);
+    composition.frameDuration = CMTimeMake(1, 30);
+    AVMutableVideoCompositionInstruction *instruction = [AVMutableVideoCompositionInstruction videoCompositionInstruction];
+    instruction.timeRange = CMTimeRangeMake(kCMTimeZero, asset.duration);
+    AVMutableVideoCompositionLayerInstruction *layerInstruction =
+        [AVMutableVideoCompositionLayerInstruction videoCompositionLayerInstructionWithAssetTrack:track];
+    [layerInstruction setTransform:preferred atTime:kCMTimeZero];
+    instruction.layerInstructions = @[layerInstruction];
+    composition.instructions = @[instruction];
+
+    NSError *error = nil;
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&error];
+    if (!reader || error) return NO;
+
+    NSDictionary *settings = @{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (id)kCVPixelBufferMetalCompatibilityKey: @YES
+    };
+    AVAssetReaderVideoCompositionOutput *output =
+        [[AVAssetReaderVideoCompositionOutput alloc] initWithVideoTracks:@[track] videoSettings:settings];
+    output.videoComposition = composition;
+    output.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:output]) return NO;
+    [reader addOutput:output];
+    if (![reader startReading]) return NO;
+
+    sReader = reader;
+    sReaderOutput = output;
+    sReaderPath = [path copy];
+    return YES;
+}
+
+static BOOL VCamStoreSampleBufferLocked(CMSampleBufferRef sampleBuffer) {
+    CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!pixelBuffer) return NO;
+    CVPixelBufferRetain(pixelBuffer);
+    @synchronized (sLock) {
+        CVPixelBufferRef previous = sCurrentVideoBuffer;
+        sCurrentVideoBuffer = pixelBuffer;
+        if (previous) CVPixelBufferRelease(previous);
+    }
+    return YES;
+}
+
+static void VCamStartReaderPumpLocked(void) {
+    if (sReaderTimer || !sEnabled) return;
+
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, sVideoFrameQueue);
+    if (!timer) return;
+    sReaderTimer = timer;
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, 0),
+                              NSEC_PER_SEC / 30,
+                              2 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        @autoreleasepool {
+            if ([VCamCopySetting(VCamVideoPausedKey) boolValue]) return;
+
+            CFTimeInterval idle = 0.0;
+            @synchronized (sLock) {
+                if (sCurrentMode != VCamModeReader || !sEnabled) return;
+                if (sLastCameraFrameAt > 0.0) idle = CACurrentMediaTime() - sLastCameraFrameAt;
+            }
+            if (idle > 2.0) return;
+
+            CMSampleBufferRef sampleBuffer = NULL;
+            BOOL needRestart = NO;
+            @synchronized (sReaderLock) {
+                if (!sReaderOutput) {
+                    needRestart = YES;
+                } else {
+                    sampleBuffer = [sReaderOutput copyNextSampleBuffer];
+                    if (!sampleBuffer) needRestart = YES;
+                }
+            }
+
+            if (sampleBuffer) {
+                BOOL stored = VCamStoreSampleBufferLocked(sampleBuffer);
+                CFRelease(sampleBuffer);
+                if (stored) {
+                    static BOOL loggedDecoderFrame = NO;
+                    if (!loggedDecoderFrame) {
+                        loggedDecoderFrame = YES;
+                        VCamSetRuntimeStatus(@"videoFramePump", @"decoder");
+                        VCamSetRuntimeStatus(@"videoFrameSize", @"解码直出 30 帧");
+                    }
+                }
+                return;
+            }
+
+            if (needRestart) {
+                NSString *path = nil;
+                @synchronized (sReaderLock) { path = [sReaderPath copy]; }
+                if (path.length == 0) return;
+                @synchronized (sReaderLock) {
+                    VCamCloseReaderLocked();
+                    VCamBuildReaderLocked(path);
+                }
+            }
         }
     });
     dispatch_resume(timer);
@@ -515,6 +672,11 @@ void loadReplacementMedia(void) {
                 VCamStopFrameTimerLocked();
                 VCamSetRuntimeStatus(@"videoFramePump", @"paused-replacement-disabled");
             }
+            if (sReaderTimer) {
+                dispatch_source_cancel(sReaderTimer);
+                sReaderTimer = nil;
+                VCamSetRuntimeStatus(@"videoFramePump", @"paused-replacement-disabled");
+            }
             VCamSetRuntimeStatus(@"replacementRendered", @NO);
             VCamSetRuntimeStatus(@"mediaState", @"disabled");
             VCamSetRuntimeStatus(@"mediaDetail", @"画面替换已关闭");
@@ -527,9 +689,62 @@ void loadReplacementMedia(void) {
             return;
         }
 
+        // Prefer the decoder path: AVAssetReader drives hardware decode straight into
+        // IOSurface-backed buffers, so frames are GPU textures with no JPEG decode
+        // and no per-frame CPU upload. Falls back to the frame sequence if unavailable.
+        BOOL isVideoSelection = [observedType isEqualToString:@"video"] ||
+            [@[@"mp4", @"mov", @"m4v", @"qt", @"3gp", @"3g2", @"avi", @"mts", @"m2ts"] containsObject:observedPath.pathExtension.lowercaseString];
+        if (isVideoSelection && sCurrentMode != VCamModeReader
+            && ![observedPath isEqualToString:sReaderPath]
+            && ![observedPath isEqualToString:sReaderFailedPath]
+            && !sReaderStarting) {
+            sReaderStarting = YES;
+            NSString *videoPath = [observedPath copy];
+            sLoadGeneration++;
+            NSUInteger readerGeneration = sLoadGeneration;
+            dispatch_async(sVideoFrameQueue, ^{
+                @autoreleasepool {
+                    BOOL started = NO;
+                    @synchronized (sReaderLock) {
+                        VCamStopReaderLocked();
+                        started = VCamBuildReaderLocked(videoPath);
+                    }
+
+                    BOOL stale = NO;
+                    @synchronized (sLock) {
+                        sReaderStarting = NO;
+                        stale = (readerGeneration != sLoadGeneration);
+                        if (!stale) {
+                            if (!started) {
+                                sReaderFailedPath = [videoPath copy];
+                                VCamSetRuntimeStatus(@"videoDecodeMode", @"frame-sequence");
+                            } else {
+                                VCamStopFrameTimerLocked();
+                                sFramePaths = nil;
+                                sFrameImage = nil;
+                                sLoadedFramesPath = nil;
+                                VCamStopVideoPlaybackLocked();
+                                sVideoPreferredTransform = CGAffineTransformIdentity;
+                                sCurrentMode = VCamModeReader;
+                                VCamSetRuntimeStatus(@"videoDecodeMode", @"hardware-decoder");
+                                VCamSetRuntimeStatus(@"mediaState", @"loaded-video");
+                                VCamSetRuntimeStatus(@"mediaDetail", @"视频已就绪（硬件解码 30 帧）");
+                                VCamSetRuntimeStatus(@"videoFramePump", @"decoder-starting");
+                                VCamStartReaderPumpLocked();
+                            }
+                        }
+                    }
+
+                    if (stale) {
+                        @synchronized (sReaderLock) { VCamStopReaderLocked(); }
+                    }
+                }
+            });
+        }
+
         // Frame-sequence mode wins over the AVPlayer path: JPEG frames are decoded
         // with ImageIO only, the one pipeline already proven to work in this daemon.
-        if (framesPath.length > 0) {
+        if (framesPath.length > 0 && sCurrentMode != VCamModeReader) {
             if (![framesPath isEqualToString:sLoadedFramesPath]) {
                 sLoadedFramesPath = [framesPath copy];
                 sLoadedPath = nil;
@@ -734,7 +949,7 @@ void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
         source = [CIImage imageWithCGImage:replacementImage.CGImage];
     } else if (mode == VCamModeFrames && frameSequenceImage.CGImage) {
         source = [CIImage imageWithCGImage:frameSequenceImage.CGImage];
-    } else if (mode == VCamModeVideo) {
+    } else if (mode == VCamModeVideo || mode == VCamModeReader) {
         // Frame extraction happens on sVideoFrameQueue. Camera delivery only
         // retains the latest frame, avoiding AVPlayer synchronization on this hot path.
         @synchronized (sLock) {

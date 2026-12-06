@@ -672,7 +672,8 @@ static NSString *VCamLocalizedState(NSString *state) {
             @"failed-access": @"读取失败", @"alive": @"正常", @"stale": @"过期",
             @"on": @"已启用", @"off": @"已停用",
             @"loaded-frames": @"视频帧就绪", @"frames": @"帧序列运行中",
-            @"frames-loading": @"帧序列加载中", @"frames-failed": @"帧序列不可用"
+            @"frames-loading": @"帧序列加载中", @"frames-failed": @"帧序列不可用",
+            @"decoder": @"解码运行中", @"decoder-starting": @"解码启动中"
         };
     });
     NSString *localized = map[state] ?: map[state.lowercaseString];
